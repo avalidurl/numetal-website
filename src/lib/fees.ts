@@ -3,10 +3,10 @@
 // and the buyback/manual-burn feed via Alchemy alchemy_getAssetTransfers.
 // env.BASE_RPC_URL (Alchemy) is required only for getBurns; getData uses public RPCs.
 
-const RPCS = [
+const RPCS = [ // batch-capable, in preference order (llamarpc dropped: HTTP 525)
   'https://mainnet.base.org',
-  'https://base.llamarpc.com',
   'https://base-rpc.publicnode.com',
+  'https://1rpc.io/base',
 ];
 const NUM = '0x57EDb7FC54ADa9Ef4E113DC05A168449e63cFbA3';
 const BURN = '0x000000000000000000000000000000000000dEaD';
@@ -30,96 +30,207 @@ export function sumHexBalances(values: readonly (string | null)[]): string | nul
   return values.reduce((total, value) => total + BigInt(value as string), 0n).toString();
 }
 
-async function ethCall(data: string): Promise<string | null> {
-  for (const rpc of RPCS) {
-    try {
-      const r = await fetch(rpc, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to: NUM, data }, 'latest'] }),
-      });
-      const j: any = await r.json();
-      if (j && j.result && j.result !== '0x') return j.result;
-    } catch {}
-  }
-  return null;
-}
+// ---------------------------------------------------------------------------
+// /fees/data engine.
+//
+// Latency/rate-limit design (why it exists): the price sources (GeckoTerminal,
+// DexScreener) answer 429 to Cloudflare egress IPs and have no usable price for
+// this token anyway. The old code re-fetched everything on EVERY request and
+// retried 429s with sleeps, which stacked to ~10 s per call (and tripped the
+// MCP's 10 s timeout). Now:
+//   1. the whole result is cached (fresh 120 s) and served stale-while-revalidate
+//      for up to 24 h, flagged `stale` + `age_s`;
+//   2. each price source is called at most once per refresh, in parallel, with a
+//      2.5 s timeout and NO sleeps/retries;
+//   3. a 429 (or empty answer) is negative-cached — honouring Retry-After,
+//      clamped to 2-15 min — so the upstream is not hammered;
+//   4. the 7 chain reads are ONE JSON-RPC batch (not 7 requests x 3 RPCs);
+//   5. a cold miss is capped at ~4.5 s; the refresh then finishes via waitUntil.
+// ---------------------------------------------------------------------------
+// Dynamic so the pure helpers stay importable under plain Node (unit tests).
+let cfw: any = null;
+import('cloudflare:workers').then((m) => { cfw = m; }, () => {});
 
-async function getDex(): Promise<any> {
+const FRESH_MS = 120_000;
+const STALE_MAX_MS = 24 * 3600_000;
+const DEX_OK_MS = 300_000;
+const DEX_BACKOFF_MIN_MS = 120_000;
+const DEX_BACKOFF_MAX_MS = 900_000;
+const UPSTREAM_TIMEOUT_MS = 2_500;
+const COLD_DEADLINE_MS = 4_500;
+const UA = { accept: 'application/json', 'User-Agent': 'numetal-fee-engine/1.0 (+https://numetal.xyz)' };
+const RESULT_KEY = 'https://numetal.xyz/__fees_v3';
+const DEX_KEY = 'https://numetal.xyz/__dex_v3';
+
+const nowMs = () => Date.now();
+const bg = (p: Promise<unknown>) => {
+  const w = cfw && cfw.waitUntil;
+  try { if (typeof w === 'function') w(p); else console.warn('numetal-fees: no waitUntil; background refresh may be cut short'); } catch (e) { console.warn('numetal-fees waitUntil', String(e)); }
+  p.catch(() => {});
+};
+
+async function readJson(key: string): Promise<any | null> {
   const cache = cacheStore();
-  const key = new Request('https://numetal.xyz/__dexcache');
-  const lastKey = new Request('https://numetal.xyz/__dexlastgood');
-  if (cache) {
-    const hit = await cache.match(key);
-    if (hit) { try { return await hit.json(); } catch {} }
-  }
-  let out: any = { price: null, fdv: null, vol24: null, mcap: null, liq: null, src: null, dexErr: null };
-  try {
-    const r = await fetch('https://api.geckoterminal.com/api/v2/networks/base/tokens/' + NUM, {
-      headers: { accept: 'application/json', 'User-Agent': 'numetal-fee-engine/1.0' },
-    });
-    if (r.ok) {
-      const j: any = await r.json();
-      const a = (j.data && j.data.attributes) || {};
-      if (a.price_usd) out = { price: a.price_usd, fdv: a.fdv_usd || null, vol24: (a.volume_usd && a.volume_usd.h24) || null, mcap: a.market_cap_usd || null, liq: null, src: 'geckoterminal', dexErr: null };
-      else out.dexErr = 'gt:noprice';
-    } else out.dexErr = 'gt:' + r.status;
-  } catch (e) { out.dexErr = 'gt:' + String(e); }
-  if (!out.price) {
-    try {
-      const r = await fetch('https://api.dexscreener.com/latest/dex/pairs/base/' + PAIR, {
-        headers: { 'User-Agent': 'numetal-fee-engine/1.0 (+https://numetal.xyz)', accept: 'application/json' },
-      });
-      if (r.ok) {
-        const d: any = await r.json();
-        const ds = (d.pairs && d.pairs[0]) || {};
-        if (ds.priceUsd) out = { price: ds.priceUsd, fdv: ds.fdv || null, vol24: (ds.volume && ds.volume.h24) || null, mcap: ds.marketCap || null, liq: (ds.liquidity && ds.liquidity.usd) || null, src: 'dexscreener', dexErr: out.dexErr };
-      } else out.dexErr = (out.dexErr ? out.dexErr + ';' : '') + 'ds:' + r.status;
-    } catch (e) { out.dexErr = (out.dexErr ? out.dexErr + ';' : '') + 'ds:' + String(e); }
-  }
-  if (out.price && cache) {
-    try {
-      await cache.put(key, new Response(JSON.stringify(out), { headers: { 'cache-control': 'public, max-age=60' } }));
-      // keep a long-lived last-good price so a transient DEX miss doesn't flicker the tile to "—"
-      await cache.put(lastKey, new Response(JSON.stringify(out), { headers: { 'cache-control': 'public, max-age=86400' } }));
-    } catch {}
-  } else if (!out.price && cache) {
-    try { const lg = await cache.match(lastKey); if (lg) { const j: any = await lg.json(); j.stalePrice = true; j.dexErr = out.dexErr; return j; } } catch {}
-  }
-  return out;
+  if (!cache) return null;
+  try { const hit = await cache.match(new Request(key)); return hit ? await hit.json() : null; } catch { return null; }
+}
+async function writeJson(key: string, data: any, maxAgeS: number): Promise<void> {
+  const cache = cacheStore();
+  if (!cache) return;
+  try { await cache.put(new Request(key), new Response(JSON.stringify(data), { headers: { 'cache-control': 'public, max-age=' + maxAgeS } })); } catch {}
 }
 
-async function getDataFresh(): Promise<any> {
-  const [bDead, bContract, bZero, team, trez, decRes, supRes, dex] = await Promise.all([
-    ethCall('0x70a08231' + pad(BURN)),
-    ethCall('0x70a08231' + pad(NUM)),
-    ethCall('0x70a08231' + pad(ZERO)),
-    ethCall('0x70a08231' + pad(TEAM)),
-    ethCall('0x70a08231' + pad(TREZ)),
-    ethCall('0x313ce567'),
-    ethCall('0x18160ddd'),
-    getDex(),
-  ]);
-  const toStr = (h: string | null) => (h ? BigInt(h).toString() : null);
-  return {
-    decimals: decRes ? Number(BigInt(decRes)) : 18,
-    burned: sumHexBalances([bDead, bContract, bZero]), team: toStr(team), treasury: toStr(trez), supply: toStr(supRes),
-    price: dex.price, fdv: dex.fdv, vol24: dex.vol24, mcap: dex.mcap, liq: dex.liq, src: dex.src, dexErr: dex.dexErr,
-    ts: Date.now(),
-  };
+// One batched JSON-RPC request; every call must succeed or we try the next RPC.
+async function chainBatch(calls: string[], trace: string[]): Promise<(string | null)[]> {
+  const body = JSON.stringify(calls.map((data, id) => ({ jsonrpc: '2.0', id, method: 'eth_call', params: [{ to: NUM, data }, 'latest'] })));
+  for (const rpc of RPCS) {
+    const t0 = nowMs();
+    const host = new URL(rpc).hostname;
+    try {
+      const r = await fetch(rpc, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+      if (!r.ok) { trace.push(host + ':' + r.status + '@' + (nowMs() - t0)); continue; }
+      const j: any = await r.json();
+      if (!Array.isArray(j)) { trace.push(host + ':nobatch@' + (nowMs() - t0)); continue; }
+      const byId = new Map<number, string | null>(j.map((x: any) => [x?.id, x?.result && x.result !== '0x' ? x.result : null]));
+      const out = calls.map((_, i) => byId.get(i) ?? null);
+      if (out.every((v) => v != null)) { trace.push(host + ':ok@' + (nowMs() - t0)); return out; }
+      trace.push(host + ':partial@' + (nowMs() - t0));
+    } catch (e) { trace.push(host + ':' + (e instanceof Error ? e.name : 'err') + '@' + (nowMs() - t0)); }
+  }
+  return calls.map(() => null);
 }
+
+function parseGT(j: any) {
+  const a = (j && j.data && j.data.attributes) || {};
+  return a.price_usd ? { price: a.price_usd, fdv: a.fdv_usd || null, vol24: (a.volume_usd && a.volume_usd.h24) || null, mcap: a.market_cap_usd || null, liq: a.total_reserve_in_usd || null, src: 'geckoterminal' } : null;
+}
+function parseDS(pairs: any[]) {
+  const ds = (pairs || []).slice().sort((x, y) => ((y.liquidity && y.liquidity.usd) || 0) - ((x.liquidity && x.liquidity.usd) || 0))[0];
+  return ds && ds.priceUsd ? { price: ds.priceUsd, fdv: ds.fdv || null, vol24: (ds.volume && ds.volume.h24) || null, mcap: ds.marketCap || null, liq: (ds.liquidity && ds.liquidity.usd) || null, src: 'dexscreener' } : null;
+}
+function backoffMs(r: Response): number {
+  const ra = r.headers.get('retry-after');
+  const s = ra && /^\d+(\.\d+)?$/.test(ra) ? Number(ra) * 1000 : DEX_BACKOFF_MIN_MS;
+  return Math.min(Math.max(s, DEX_BACKOFF_MIN_MS), DEX_BACKOFF_MAX_MS);
+}
+
+let dexInflight: Promise<any> | null = null;
+let dexMem: any = null;
+async function getDex(): Promise<any> {
+  const now = nowMs();
+  const cached = dexMem && dexMem.until > now ? dexMem : await readJson(DEX_KEY);
+  if (cached && cached.until > now) { dexMem = cached; return cached.value; }
+  if (!dexInflight) dexInflight = fetchDex(cached).finally(() => { dexInflight = null; });
+  return dexInflight;
+}
+async function fetchDex(prev: any): Promise<any> {
+  const errs: string[] = [];
+  let backoff = 0;
+  const call = async (url: string, label: string, parse: (j: any) => any) => {
+    try {
+      const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+      if (r.status === 429) { errs.push(label + ':429'); backoff = Math.max(backoff, backoffMs(r)); return null; }
+      if (!r.ok) { errs.push(label + ':' + r.status); return null; }
+      const p = parse(await r.json());
+      if (!p) errs.push(label + ':noprice');
+      return p;
+    } catch (e) { errs.push(label + ':' + (e instanceof Error ? e.name : 'err')); return null; }
+  };
+  const [gt, ds] = await Promise.all([
+    call('https://api.geckoterminal.com/api/v2/networks/base/tokens/' + NUM, 'gt', parseGT),
+    call('https://api.dexscreener.com/latest/dex/tokens/' + NUM, 'ds', (j) => parseDS(j && j.pairs)),
+  ]);
+  const picks = [gt, ds].filter(Boolean) as any[];
+  picks.sort((a, b) => (Number(b.liq) || 0) - (Number(a.liq) || 0));
+  const t = nowMs();
+  const dexErr = errs.length ? errs.join(';') : null;
+  let value: any;
+  if (picks.length) value = { ...picks[0], dexErr, savedAt: t };
+  else {
+    const lg = (prev && prev.value && prev.value.price ? prev.value : null) || (await readJson(DEX_KEY + '_lastgood'));
+    value = lg ? { ...lg, stalePrice: true, staleAge: Math.round((t - (lg.savedAt || t)) / 1000), dexErr }
+               : { price: null, fdv: null, vol24: null, mcap: null, liq: null, src: null, dexErr };
+  }
+  const entry = { value, until: t + (backoff || DEX_OK_MS) };
+  dexMem = entry;
+  await writeJson(DEX_KEY, entry, 86400);
+  if (picks.length) await writeJson(DEX_KEY + '_lastgood', value, 86400);
+  return value;
+}
+
+async function refresh(): Promise<any> {
+  const trace: string[] = [];
+  const t0 = nowMs();
+  const [dec, sup, bDead, bContract, bZero, team, trez] = await chainBatch([
+    '0x313ce567', '0x18160ddd',
+    '0x70a08231' + pad(BURN), '0x70a08231' + pad(NUM), '0x70a08231' + pad(ZERO),
+    '0x70a08231' + pad(TEAM), '0x70a08231' + pad(TREZ),
+  ], trace).then((r) => r, () => Array(7).fill(null));
+  const chainMs = nowMs() - t0;
+  const dex = await getDex();
+  const toStr = (h: string | null) => (h ? BigInt(h).toString() : null);
+  const t = nowMs();
+  const data: any = {
+    decimals: dec ? Number(BigInt(dec)) : 18,
+    burned: sumHexBalances([bDead, bContract, bZero]), team: toStr(team), treasury: toStr(trez), supply: toStr(sup),
+    price: dex.price, fdv: dex.fdv, vol24: dex.vol24, mcap: dex.mcap, liq: dex.liq, src: dex.src, dexErr: dex.dexErr,
+    stalePrice: dex.stalePrice || undefined, staleAge: dex.staleAge || undefined,
+    ts: t, savedAt: t,
+    // how this refresh went (chain batch attempts + total ms); handy when an upstream degrades
+    refresh: { chain_ms: chainMs, total_ms: t - t0, rpc: trace.join(',') },
+  };
+  // Only replace the stored result when the chain read worked; a half-empty
+  // result must never overwrite a good one.
+  if (data.burned != null) { mem = data; await writeJson(RESULT_KEY, data, 86400); }
+  return data;
+}
+
+let mem: any = null;
+let inflight: Promise<any> | null = null;
+let inflightSince = 0;
+const startRefresh = () => {
+  // a refresh that was cut off (isolate eviction, hung socket) must not block retries forever
+  if (inflight && nowMs() - inflightSince > 15_000) inflight = null;
+  if (!inflight) {
+    inflightSince = nowMs();
+    inflight = refresh().then(
+      (d) => { console.log('numetal-fees refresh', JSON.stringify(d.refresh), 'burned', d.burned != null); return d; },
+      (e) => { console.warn('numetal-fees refresh failed', String(e)); throw e; },
+    ).finally(() => { inflight = null; });
+  }
+  return inflight;
+};
+
+const present = (d: any, stale: boolean, cache: string) => {
+  const { savedAt, ...rest } = d;
+  const age = Math.max(0, Math.round((nowMs() - (savedAt || d.ts || nowMs())) / 1000));
+  return { ...rest, stale: stale || undefined, cache, age_s: age, fetched_at: new Date(savedAt || d.ts || nowMs()).toISOString() };
+};
 
 export async function getData(): Promise<any> {
-  const cache = cacheStore();
-  const key = new Request('https://numetal.xyz/__lastgood');
-  let fresh: any = null;
-  try { fresh = await getDataFresh(); } catch {}
-  if (fresh && fresh.burned) {
-    if (cache) { try { await cache.put(key, new Response(JSON.stringify(fresh), { headers: { 'cache-control': 'public, max-age=600' } })); } catch {} }
-    return fresh;
+  // another isolate may have refreshed since this one last did: when our in-memory copy is
+  // no longer fresh, prefer whichever of {memory, edge cache} is newer.
+  let stored = mem;
+  if (!stored || nowMs() - (stored.savedAt || stored.ts || 0) >= FRESH_MS) {
+    const c = await readJson(RESULT_KEY);
+    if (c && (!stored || (c.savedAt || 0) > (stored.savedAt || 0))) stored = c;
   }
-  if (cache) { try { const hit = await cache.match(key); if (hit) { const lg: any = await hit.json(); lg.stale = true; return lg; } } catch {} }
-  return fresh || { decimals: 18, burned: null, team: null, treasury: null, supply: null, price: null, fdv: null, vol24: null, mcap: null, liq: null, src: null, dexErr: 'no-data', ts: Date.now() };
+  if (stored && stored.burned != null) {
+    mem = stored;
+    const age = nowMs() - (stored.savedAt || stored.ts || 0);
+    if (age < FRESH_MS) return present(stored, false, 'hit');
+    if (age < STALE_MAX_MS) { bg(startRefresh()); return present(stored, true, 'stale'); }
+  }
+  // cold miss: wait, but never longer than COLD_DEADLINE_MS
+  let timer: any;
+  const timeout = new Promise<null>((res) => { timer = setTimeout(() => res(null), COLD_DEADLINE_MS); });
+  const p = startRefresh();
+  bg(p);
+  let fresh: any = null;
+  try { fresh = await Promise.race([p, timeout]); } catch {}
+  clearTimeout(timer);
+  if (fresh) return present(fresh, false, 'miss');
+  return { decimals: 18, burned: null, team: null, treasury: null, supply: null, price: null, fdv: null, vol24: null, mcap: null, liq: null, src: null, dexErr: 'warming-up', stale: true, cache: 'none', ts: nowMs() };
 }
 
 export async function getBurns(env: any): Promise<any[]> {

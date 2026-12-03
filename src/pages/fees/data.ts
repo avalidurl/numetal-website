@@ -8,7 +8,7 @@ const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-cont
 export const GET: APIRoute = async () => {
   try {
     const d: any = await getData();
-    if (d && typeof d === 'object') delete d.dexErr;
+    // dexErr stays in the payload (short codes like "gt:429"); the live worker has exposed it since 13 Nov.
     return new Response(JSON.stringify(d), { headers });
   } catch {
     return new Response(JSON.stringify({ error: 'upstream_unavailable' }), { status: 502, headers });
