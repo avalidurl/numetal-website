@@ -52,6 +52,9 @@ let cfw: any = null;
 import('cloudflare:workers').then((m) => { cfw = m; }, () => {});
 
 const FRESH_MS = 120_000;
+// Past this age a reader waits for a refresh (bounded by COLD_DEADLINE_MS) instead of
+// being handed old numbers; the stored result is only the fallback if that refresh fails.
+const STALE_SERVE_MS = 600_000;
 const STALE_MAX_MS = 24 * 3600_000;
 const DEX_OK_MS = 300_000;
 const DEX_BACKOFF_MIN_MS = 120_000;
@@ -81,11 +84,15 @@ async function writeJson(key: string, data: any, maxAgeS: number): Promise<void>
 }
 
 // One batched JSON-RPC request; every call must succeed or we try the next RPC.
+// The public RPCs throttle or time out from Cloudflare egress now and then, so the
+// Worker's own Alchemy endpoint (secret BASE_RPC_URL) is the fallback before 1rpc.
 async function chainBatch(calls: string[], trace: string[]): Promise<(string | null)[]> {
   const body = JSON.stringify(calls.map((data, id) => ({ jsonrpc: '2.0', id, method: 'eth_call', params: [{ to: NUM, data }, 'latest'] })));
-  for (const rpc of RPCS) {
+  const own = cfw && cfw.env && typeof cfw.env.BASE_RPC_URL === 'string' ? [cfw.env.BASE_RPC_URL] : [];
+  const pool = [...RPCS.slice(0, 2), ...own, ...RPCS.slice(2)];
+  for (const rpc of pool) {
     const t0 = nowMs();
-    const host = new URL(rpc).hostname;
+    const host = own.includes(rpc) ? 'alchemy' : new URL(rpc).hostname;
     try {
       const r = await fetch(rpc, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
       if (!r.ok) { trace.push(host + ':' + r.status + '@' + (nowMs() - t0)); continue; }
@@ -219,8 +226,9 @@ export async function getData(): Promise<any> {
     mem = stored;
     const age = nowMs() - (stored.savedAt || stored.ts || 0);
     if (age < FRESH_MS) return present(stored, false, 'hit');
-    if (age < STALE_MAX_MS) { bg(startRefresh()); return present(stored, true, 'stale'); }
+    if (age < STALE_SERVE_MS) { bg(startRefresh()); return present(stored, true, 'stale'); }
   }
+  const fallback = stored && stored.burned != null && nowMs() - (stored.savedAt || stored.ts || 0) < STALE_MAX_MS ? stored : null;
   // cold miss: wait, but never longer than COLD_DEADLINE_MS
   let timer: any;
   const timeout = new Promise<null>((res) => { timer = setTimeout(() => res(null), COLD_DEADLINE_MS); });
@@ -229,6 +237,8 @@ export async function getData(): Promise<any> {
   let fresh: any = null;
   try { fresh = await Promise.race([p, timeout]); } catch {}
   clearTimeout(timer);
+  if (fresh && fresh.burned != null) return present(fresh, false, 'miss');
+  if (fallback) return present(fallback, true, 'stale');
   if (fresh) return present(fresh, false, 'miss');
   return { decimals: 18, burned: null, team: null, treasury: null, supply: null, price: null, fdv: null, vol24: null, mcap: null, liq: null, src: null, dexErr: 'warming-up', stale: true, cache: 'none', ts: nowMs() };
 }
