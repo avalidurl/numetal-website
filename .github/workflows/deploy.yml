@@ -1,0 +1,45 @@
+name: Deploy Worker
+
+# Builds main and deploys the numetal-site Worker with wrangler.
+# Needs two repository secrets: CLOUDFLARE_API_TOKEN (Workers Scripts:Edit,
+# Account:Read, Workers Routes / custom domains on numetal.xyz) and
+# CLOUDFLARE_ACCOUNT_ID. Until they exist the job builds + tests and skips
+# the deploy step, so a push can never half-deploy.
+# Worker responses are not stored in the zone cache, so no purge is needed;
+# /fees/data does its own 120 s stale-while-revalidate caching in code.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/wiki/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-numetal-site
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.2.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Deploy (skipped until Cloudflare secrets are set)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; built and tested, deploy skipped."
+            exit 0
+          fi
+          npx --yes wrangler@4 deploy -c dist/server/wrangler.json --message "main ${GITHUB_SHA::7}"
